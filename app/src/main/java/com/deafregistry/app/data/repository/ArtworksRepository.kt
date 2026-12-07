@@ -1,5 +1,9 @@
 package com.deafregistry.app.data.repository
 
+import com.deafregistry.app.data.local.dao.ArtworkDao
+import com.deafregistry.app.data.local.dao.ArtworkFolderDao
+import com.deafregistry.app.data.local.entity.ArtworkEntity
+import com.deafregistry.app.data.local.entity.ArtworkFolderEntity
 import com.deafregistry.app.data.remote.ApiService
 import com.deafregistry.app.data.remote.dto.ArtworkDto
 import com.deafregistry.app.data.remote.dto.ArtworkFolderDto
@@ -20,26 +24,86 @@ import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.io.IOException
 
-// Thin wrapper directly over ApiService, no Room/offline sync - artwork galleries are inherently
-// online (thumbnails, zoom, admin review all require network), same template as ChatRepository.
-class ArtworksRepository(private val api: ApiService) {
+// Thin wrapper over ApiService - uploads, admin review, folder/artwork mutations all genuinely
+// need a live connection, same template as ChatRepository. The read paths (listFolders,
+// getFolder, listArtworks) are the exception: they mirror the last successful fetch into Room
+// and fall back to that cache on IOException, so a folder/gallery the user already opened while
+// online still shows its (already Coil-disk-cached) images when the connection drops later -
+// without this, going offline cleared the list itself and left nothing to even try loading.
+class ArtworksRepository(
+    private val api: ApiService,
+    private val folderDao: ArtworkFolderDao,
+    private val artworkDao: ArtworkDao
+) {
+
+    private fun ArtworkFolderDto.toEntity() = ArtworkFolderEntity(
+        id = id, parentId = parentId, name = name, createdBy = createdBy, createdAt = createdAt,
+        updatedAt = updatedAt, imageCount = imageCount, subfolderCount = subfolderCount, coverUrl = coverUrl
+    )
+
+    private fun ArtworkFolderEntity.toDto() = ArtworkFolderDto(
+        id = id, parentId = parentId, name = name, createdBy = createdBy, createdAt = createdAt,
+        updatedAt = updatedAt, imageCount = imageCount, subfolderCount = subfolderCount, coverUrl = coverUrl
+    )
+
+    private fun ArtworkDto.toEntity() = ArtworkEntity(
+        id = id, folderId = folderId, fileName = fileName, publicUrlOriginal = publicUrlOriginal,
+        publicUrlOptimized = publicUrlOptimized, publicUrlThumbnail = publicUrlThumbnail, format = format,
+        widthPx = widthPx, heightPx = heightPx, originalSizeBytes = originalSizeBytes,
+        optimizedSizeBytes = optimizedSizeBytes, publishStatus = publishStatus, deletedStatus = deletedStatus,
+        uploadedBy = uploadedBy, uploadedByName = uploadedByName, uploadedAt = uploadedAt,
+        publishedAt = publishedAt, deletedAt = deletedAt
+    )
+
+    private fun ArtworkEntity.toDto() = ArtworkDto(
+        id = id, folderId = folderId, fileName = fileName, publicUrlOriginal = publicUrlOriginal,
+        publicUrlOptimized = publicUrlOptimized, publicUrlThumbnail = publicUrlThumbnail, format = format,
+        widthPx = widthPx, heightPx = heightPx, originalSizeBytes = originalSizeBytes,
+        optimizedSizeBytes = optimizedSizeBytes, publishStatus = publishStatus, deletedStatus = deletedStatus,
+        uploadedBy = uploadedBy, uploadedByName = uploadedByName, uploadedAt = uploadedAt,
+        publishedAt = publishedAt, deletedAt = deletedAt
+    )
 
     // Folders
     // Folders (and artworks, see listArtworks) are always returned name-ascending by the server -
     // not a client-configurable sort.
-    suspend fun listFolders(search: String? = null, parentId: Int? = null): List<ArtworkFolderDto> =
-        api.getArtworkFolders(search?.takeIf { it.isNotBlank() }, parentId)
+    //
+    // Only the unfiltered listing (no search text) is cached/read as a fallback - a search result
+    // is a subset of a folder's contents, and caching it under the same key would make a later
+    // offline load of that folder look like it only ever had those few matches.
+    suspend fun listFolders(search: String? = null, parentId: Int? = null): List<ArtworkFolderDto> {
+        val blankSearch = search.isNullOrBlank()
+        return try {
+            val result = api.getArtworkFolders(search?.takeIf { it.isNotBlank() }, parentId)
+            if (blankSearch) folderDao.replaceForParent(parentId, result.map { it.toEntity() })
+            result
+        } catch (e: IOException) {
+            if (!blankSearch) throw e
+            folderDao.getByParent(parentId).map { it.toDto() }
+        }
+    }
 
-    suspend fun getFolder(id: Int): ArtworkFolderDto = api.getArtworkFolder(id)
+    suspend fun getFolder(id: Int): ArtworkFolderDto = try {
+        api.getArtworkFolder(id).also { folderDao.insertAll(listOf(it.toEntity())) }
+    } catch (e: IOException) {
+        folderDao.getById(id)?.toDto() ?: throw e
+    }
+
     suspend fun createFolder(name: String, parentId: Int? = null): ArtworkFolderDto =
         api.createArtworkFolder(CreateFolderRequest(name, parentId))
     suspend fun renameFolder(id: Int, name: String): ArtworkFolderDto = api.renameArtworkFolder(id, RenameFolderRequest(name))
     suspend fun deleteFolder(id: Int) = api.deleteArtworkFolder(id)
 
     // Artworks
-    suspend fun listArtworks(folderId: Int, includeAll: Boolean = false): List<ArtworkDto> =
-        api.getArtworks(folderId, includeAll.takeIf { it })
+    suspend fun listArtworks(folderId: Int, includeAll: Boolean = false): List<ArtworkDto> = try {
+        val result = api.getArtworks(folderId, includeAll.takeIf { it })
+        artworkDao.replaceForFolder(folderId, result.map { it.toEntity() })
+        result
+    } catch (e: IOException) {
+        artworkDao.getByFolder(folderId).map { it.toDto() }
+    }
 
     suspend fun getArtwork(id: Int): ArtworkDto = api.getArtwork(id)
     suspend fun listRecycleBin(): List<ArtworkDto> = api.getArtworkRecycleBin()

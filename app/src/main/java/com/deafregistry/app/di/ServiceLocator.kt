@@ -58,7 +58,9 @@ object ServiceLocator {
     val adminRepository: AdminRepository by lazy { AdminRepository(api) }
     val calendarEventRepository: CalendarEventRepository by lazy { CalendarEventRepository(api) }
     val chatRepository: ChatRepository by lazy { ChatRepository(api) }
-    val artworksRepository: ArtworksRepository by lazy { ArtworksRepository(api) }
+    val artworksRepository: ArtworksRepository by lazy {
+        ArtworksRepository(api, database.artworkFolderDao(), database.artworkDao())
+    }
 
     val settingsRepository: SettingsRepository by lazy {
         SettingsRepository(api, requireContext().getSharedPreferences("app_settings", Context.MODE_PRIVATE))
